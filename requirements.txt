@@ -1,0 +1,6 @@
+# Install only the client(s) for the backend(s) you plan to use.
+# The mock backend needs neither.
+
+openai>=1.0        # needed for --backend openai (also used for vLLM via OPENAI_BASE_URL,
+                    # and for --backend deepseek, which is OpenAI-compatible)
+anthropic>=0.34     # needed for --backend anthropic
