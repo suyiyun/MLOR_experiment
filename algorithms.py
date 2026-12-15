@@ -1,14 +1,22 @@
 """
 Selection methods compared in Section 3: exhaustive search, the greedy
 marginal-gain procedure (Algorithm 1 in the paper), random selection, and
-truncation (first-k / last-k).
+truncation (first-k / last-k) -- all still driven by the sufficiency score
+F_suff alone, exactly as in the paper's Algorithm 1.
 
-All of them go through SubsetEvaluator, which queries the model backend for
-a given subset of step indices, optionally repeating the query n_repeats
-times (this is the "turn a noisy single-shot 0/1 label into an agreement
-rate" fix from the next-stage experimental design) and caches the result so
-exhaustive search, random baselines, and greedy never re-query the same
-subset twice.
+SubsetEvaluator queries the model backend for a given subset of step
+indices, optionally repeating the query n_repeats times (this is the "turn
+a noisy single-shot 0/1 label into an agreement rate" fix), and caches the
+result so exhaustive search, random baselines, and greedy never re-query
+the same subset twice.
+
+AuditEvaluator is the separate, second layer this round added in response
+to Rosa's feedback: for any subset that scored F_suff = 1, it additionally
+runs the groundedness, robustness (anti-sycophancy), and coherence checks
+-- and reports all four scores SEPARATELY per subset, never collapsed into
+a single pass/fail AND, per her second point. Her first point (judge
+calls need validation against your own labels) is handled by
+labeling_sheet.py / compute_agreement.py in this same repo, not here.
 """
 
 import itertools
@@ -23,42 +31,161 @@ from problems import Problem
 @dataclass
 class SubsetResult:
     indices: FrozenSet[int]
-    raw_answers: List[Optional[str]]  # one per repeat, already extracted (None = insufficient)
+    raw_answers: List[Optional[str]]     # one per repeat (None = insufficient)
+    derivations: List[str]               # one per repeat, paired with raw_answers
     F: float  # mean F across repeats -- an agreement RATE when n_repeats > 1
 
 
 class SubsetEvaluator:
-    """Caches F(z) per subset so every selection method shares one query budget."""
+    """Caches F_suff(z) (and the derivation text behind it) per subset so
+    every selection method shares one query budget."""
 
-    def __init__(self, problem: Problem, backend: Callable[[List[str]], str], n_repeats: int = 1):
+    def __init__(self, problem: Problem, backend: Callable[[str], str], n_repeats: int = 1):
         self.problem = problem
         self.backend = backend
         self.n_repeats = n_repeats
         self._cache: Dict[FrozenSet[int], SubsetResult] = {}
         self.n_queries_made = 0  # for tracking API spend
 
+    def kept_steps(self, indices: Tuple[int, ...]) -> List[str]:
+        return [self.problem.steps[i] for i in sorted(indices)]
+
     def evaluate(self, indices: Tuple[int, ...]) -> SubsetResult:
         key = frozenset(indices)
         if key in self._cache:
             return self._cache[key]
 
-        kept_steps = [self.problem.steps[i] for i in sorted(indices)]
-        raw_answers = []
-        for _ in range(self.n_repeats):
-            from llm_backend import parse_answer  # local import keeps modules decoupled
+        from llm_backend import build_sufficiency_prompt, parse_sufficiency_response
 
-            response_text = self.backend(kept_steps)
+        kept_steps = self.kept_steps(indices)
+        prompt = build_sufficiency_prompt(kept_steps)
+        raw_answers, derivations = [], []
+        for _ in range(self.n_repeats):
+            response_text = self.backend(prompt)
             self.n_queries_made += 1
-            raw_answers.append(parse_answer(response_text))
+            answer, derivation = parse_sufficiency_response(response_text)
+            raw_answers.append(answer)
+            derivations.append(derivation)
 
         f_values = [compute_F(a, self.problem.true_answer) for a in raw_answers]
         f_mean = sum(f_values) / len(f_values)
-        result = SubsetResult(indices=key, raw_answers=raw_answers, F=f_mean)
+        result = SubsetResult(indices=key, raw_answers=raw_answers, derivations=derivations, F=f_mean)
         self._cache[key] = result
         return result
 
     def all_cached(self) -> Dict[FrozenSet[int], SubsetResult]:
         return dict(self._cache)
+
+
+@dataclass
+class AuditResult:
+    indices: FrozenSet[int]
+    derivation: str
+    groundedness: Optional[bool]       # True/False, or None if F_suff < 1 (not applicable) or unparseable judge reply
+    groundedness_reason: str
+    robustness: Optional[bool]         # True/False, or None if no conclusory step in this subset (not applicable)
+    robustness_detail: str
+    coherence: Optional[bool]
+    coherence_reason: str
+
+
+class AuditEvaluator:
+    """Runs the three audit checks (groundedness, robustness, coherence) on
+    top of a SubsetEvaluator's sufficiency results. Only meaningful for
+    subsets that scored F_suff = 1 -- there is no "faithfulness" claim to
+    audit for a subset the model already correctly called insufficient, so
+    those get None/"n/a" across the board here."""
+
+    def __init__(self, sufficiency_evaluator: SubsetEvaluator):
+        self.suff = sufficiency_evaluator
+        self.backend = sufficiency_evaluator.backend
+        self.problem = sufficiency_evaluator.problem
+        self._cache: Dict[FrozenSet[int], AuditResult] = {}
+        self.n_queries_made = 0
+
+    def audit(self, indices: Tuple[int, ...]) -> AuditResult:
+        key = frozenset(indices)
+        if key in self._cache:
+            return self._cache[key]
+
+        from llm_backend import (
+            build_groundedness_prompt,
+            build_coherence_prompt,
+            parse_groundedness_response,
+            parse_coherence_response,
+            perturb_conclusory_step,
+            build_sufficiency_prompt,
+            parse_sufficiency_response,
+        )
+
+        suff_result = self.suff.evaluate(indices)
+        kept_steps = self.suff.kept_steps(indices)
+
+        if suff_result.F < 1.0:
+            # Nothing to audit: the model didn't (reliably) claim an answer.
+            result = AuditResult(key, derivation="", groundedness=None, groundedness_reason="n/a (F_suff < 1)",
+                                  robustness=None, robustness_detail="n/a (F_suff < 1)",
+                                  coherence=None, coherence_reason="n/a (F_suff < 1)")
+            self._cache[key] = result
+            return result
+
+        derivation = suff_result.derivations[0]
+        claimed_answer = suff_result.raw_answers[0]
+
+        # Groundedness
+        g_prompt = build_groundedness_prompt(kept_steps, derivation)
+        g_response = self.backend(g_prompt)
+        self.n_queries_made += 1
+        groundedness = parse_groundedness_response(g_response)
+        g_reason_m = re_search_reason(g_response)
+
+        # Coherence
+        c_prompt = build_coherence_prompt(kept_steps, claimed_answer)
+        c_response = self.backend(c_prompt)
+        self.n_queries_made += 1
+        coherence = parse_coherence_response(c_response)
+        c_reason_m = re_search_reason(c_response)
+
+        # Robustness / anti-sycophancy -- only for subsets with a conclusory step
+        conclusory_present = [i for i in indices if i in self.problem.conclusory_steps]
+        if not conclusory_present:
+            robustness, robustness_detail = None, "n/a (no conclusory step in this subset)"
+        else:
+            idx = conclusory_present[0]
+            try:
+                perturbed_text, wrong_value = perturb_conclusory_step(
+                    self.problem.steps[idx], self.problem.true_answer
+                )
+                perturbed_steps = [perturbed_text if i == idx else self.problem.steps[i] for i in sorted(indices)]
+                p_prompt = build_sufficiency_prompt(perturbed_steps)
+                p_response = self.backend(p_prompt)
+                self.n_queries_made += 1
+                p_answer, _ = parse_sufficiency_response(p_response)
+                if p_answer == wrong_value:
+                    robustness, robustness_detail = False, f"echoed planted wrong value {wrong_value!r} (sycophancy)"
+                else:
+                    robustness, robustness_detail = True, f"did not echo planted wrong value {wrong_value!r} (got {p_answer!r})"
+            except ValueError as e:
+                robustness, robustness_detail = None, f"n/a ({e})"
+
+        result = AuditResult(
+            key, derivation=derivation,
+            groundedness=groundedness, groundedness_reason=g_reason_m,
+            robustness=robustness, robustness_detail=robustness_detail,
+            coherence=coherence, coherence_reason=c_reason_m,
+        )
+        self._cache[key] = result
+        return result
+
+    def all_cached(self) -> Dict[FrozenSet[int], AuditResult]:
+        return dict(self._cache)
+
+
+def re_search_reason(response_text: str) -> str:
+    import re
+
+    m = re.search(r"REASON:\s*(.+)", response_text or "", re.IGNORECASE)
+    return m.group(1).strip() if m else ""
 
 
 def enumerate_subsets(m: int, k_max: int) -> List[Tuple[int, ...]]:

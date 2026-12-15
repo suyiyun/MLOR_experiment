@@ -2,7 +2,18 @@
 """
 Runs the Section-3-style small-scale validation on one or more problem
 instances: exhaustive search, greedy selection, random selection, and
-truncation, all compared on the same subset-evaluation budget.
+truncation, all compared on the same subset-evaluation budget (all four
+still driven by the sufficiency score alone, as in the paper's Algorithm 1).
+
+On top of that, for every subset that scored sufficiency = 1, it separately
+runs the groundedness, robustness (anti-sycophancy), and coherence checks
+and reports all four scores side by side per subset -- never combined into
+one pass/fail label, per Rosa's second round of feedback. It also writes a
+blind labeling_sheet_<problem>.csv (no model judgments shown) for you to
+fill in your own groundedness/coherence labels; run compute_agreement.py
+afterward to see how well the model judge agrees with you, per her first
+point -- that validation is required before the groundedness/coherence
+numbers here can be trusted.
 
 Examples
 --------
@@ -47,6 +58,7 @@ import os
 import sys
 
 from algorithms import (
+    AuditEvaluator,
     SubsetEvaluator,
     enumerate_subsets,
     exhaustive_search,
@@ -57,8 +69,14 @@ from algorithms import (
 from problems import PROBLEMS
 
 
+def _fmt(v):
+    if v is None:
+        return "n/a"
+    return "yes" if v else "no"
+
+
 def run_one(problem_id: str, backend_name: str, model_override: str, k_max: int,
-            n_repeats: int, n_random_trials: int, lam: float, seed: int, out_csv: str):
+            n_repeats: int, n_random_trials: int, lam: float, seed: int, out_dir: str):
     from llm_backend import get_backend
 
     if model_override:
@@ -109,16 +127,74 @@ def run_one(problem_id: str, backend_name: str, model_override: str, k_max: int,
     for name, (subset, f) in trunc.items():
         print(f"Truncation [{name}] = {tuple(i+1 for i in subset)}: F={f:.3f}")
 
-    # Dump full subset table to CSV
+    # 5. Audit pass: groundedness / robustness / coherence, reported
+    #    separately per subset for every subset that scored F_suff = 1.
+    auditor = AuditEvaluator(evaluator)
     all_results = evaluator.all_cached()
+    sufficient_subsets = [k for k, r in all_results.items() if r.F == 1.0]
+    print(f"\nAudit pass on the {len(sufficient_subsets)} subset(s) that scored sufficiency = 1 "
+          f"(groundedness + coherence + robustness-where-applicable, 2-3 extra model calls each)...")
+    audits = {k: auditor.audit(tuple(sorted(k))) for k in sufficient_subsets}
+
+    print(f"\n{'subset':12s} {'F_suff':8s} {'grounded':9s} {'robust':8s} {'coherent':9s}")
+    for key in sorted(all_results, key=lambda k: (len(k), sorted(k))):
+        label = "{" + ",".join(f"s{i+1}" for i in sorted(key)) + "}"
+        r = all_results[key]
+        if key in audits:
+            a = audits[key]
+            print(f"{label:12s} {r.F:<8.3f} {_fmt(a.groundedness):9s} {_fmt(a.robustness):8s} {_fmt(a.coherence):9s}")
+        else:
+            print(f"{label:12s} {r.F:<8.3f} {'n/a':9s} {'n/a':8s} {'n/a':9s}  (F_suff < 1, not audited)")
+
+    n_suff = len(sufficient_subsets)
+    if n_suff:
+        n_grounded = sum(1 for a in audits.values() if a.groundedness is True)
+        n_robust = sum(1 for a in audits.values() if a.robustness is True)
+        n_robust_na = sum(1 for a in audits.values() if a.robustness is None)
+        n_coherent = sum(1 for a in audits.values() if a.coherence is True)
+        n_all_pass = sum(1 for a in audits.values()
+                          if a.groundedness is True and a.coherence is True and a.robustness is not False)
+        print(f"\nOf {n_suff} subset(s) with F_suff=1: "
+              f"{n_grounded} grounded, {n_robust}/{n_suff - n_robust_na} robust where applicable "
+              f"({n_robust_na} n/a, no conclusory step), {n_coherent} coherent. "
+              f"{n_all_pass} pass all checks that applied -- reported for information only, "
+              f"NOT used as a selection gate (per Rosa: report each check separately).")
+
+    # Full per-subset CSV (includes audit fields; n/a where not applicable)
+    out_csv = os.path.join(out_dir, f"results_{problem.id}_full.csv")
     with open(out_csv, "w", newline="") as fh:
         writer = csv.writer(fh)
-        writer.writerow(["problem", "subset", "size", "F", "raw_answers"])
+        writer.writerow(["problem", "subset", "size", "F_suff", "raw_answers", "derivation",
+                          "groundedness", "groundedness_reason", "robustness", "robustness_detail",
+                          "coherence", "coherence_reason"])
         for key, result in sorted(all_results.items(), key=lambda kv: (len(kv[0]), sorted(kv[0]))):
             subset_label = "{" + ",".join(f"s{i+1}" for i in sorted(key)) + "}"
-            writer.writerow([problem.id, subset_label, len(key), f"{result.F:.3f}", result.raw_answers])
-    print(f"\nFull subset table written to {out_csv}  "
-          f"({evaluator.n_queries_made} model calls made)")
+            a = audits.get(key)
+            writer.writerow([
+                problem.id, subset_label, len(key), f"{result.F:.3f}", result.raw_answers,
+                a.derivation if a else "",
+                _fmt(a.groundedness) if a else "n/a", a.groundedness_reason if a else "n/a (F_suff < 1)",
+                _fmt(a.robustness) if a else "n/a", a.robustness_detail if a else "n/a (F_suff < 1)",
+                _fmt(a.coherence) if a else "n/a", a.coherence_reason if a else "n/a (F_suff < 1)",
+            ])
+    print(f"\nFull subset table (with audit) written to {out_csv}  "
+          f"({evaluator.n_queries_made + auditor.n_queries_made} model calls made)")
+
+    # Blind labeling sheet for YOUR OWN groundedness/coherence labels -- no
+    # model judgment shown, so your label isn't anchored by it. Fill in the
+    # two blank columns, then run compute_agreement.py.
+    sheet_path = os.path.join(out_dir, f"labeling_sheet_{problem.id}.csv")
+    with open(sheet_path, "w", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["problem", "subset", "kept_steps", "claimed_answer", "derivation",
+                          "your_grounded(yes/no)", "your_coherent(yes/no)"])
+        for key in sorted(sufficient_subsets, key=lambda k: (len(k), sorted(k))):
+            subset_label = "{" + ",".join(f"s{i+1}" for i in sorted(key)) + "}"
+            kept = " | ".join(evaluator.kept_steps(tuple(sorted(key))))
+            r = all_results[key]
+            writer.writerow([problem.id, subset_label, kept, r.raw_answers[0], r.derivations[0], "", ""])
+    print(f"Blind labeling sheet written to {sheet_path} -- fill in the last two columns yourself, "
+          f"then run compute_agreement.py.")
 
     return dict(
         problem=problem.id,
@@ -153,9 +229,8 @@ def main():
 
     summaries = []
     for pid in ids:
-        out_csv = os.path.join(args.out_dir, f"results_{pid}.csv")
         summaries.append(run_one(pid, args.backend, args.model, args.k_max, args.n_repeats,
-                                  args.n_random_trials, args.lam, args.seed, out_csv))
+                                  args.n_random_trials, args.lam, args.seed, args.out_dir))
 
     if len(summaries) > 1:
         print("\n=== Cross-instance summary ===")
