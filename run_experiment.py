@@ -210,7 +210,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--problem", default="bakery",
                      help=f"Problem id ({', '.join(PROBLEMS)}) or 'all'.")
-    ap.add_argument("--backend", default="mock", choices=["openai", "anthropic", "deepseek", "mock"])
+    ap.add_argument("--backend", default="mock", choices=["openai", "anthropic", "deepseek", "replay", "mock"])
     ap.add_argument("--model", default=None, help="Override the backend's default model name.")
     ap.add_argument("--k-max", type=int, default=2)
     ap.add_argument("--n-repeats", type=int, default=1,

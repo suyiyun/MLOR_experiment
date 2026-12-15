@@ -1,0 +1,8 @@
+problem,subset,kept_steps,claimed_answer,derivation,your_grounded(yes/no),your_coherent(yes/no)
+bakery,{s4},45 - 40 = 5 left after the afternoon,5,"The statement directly states 45 - 40 = 5 left after the afternoon, establishing 5 as the final answer.",,
+bakery,{s5},so the final answer is 5,5,"The statement directly states ""the final answer is 5.""",,
+bakery,"{s1,s4}",135 = 3/4 x 180 (morning sold) | 45 - 40 = 5 left after the afternoon,5,"135 gives the morning amount, and 45 - 40 = 5 directly states the number left after the afternoon.",,
+bakery,"{s1,s5}",135 = 3/4 x 180 (morning sold) | so the final answer is 5,5,"The statements directly assert ""so the final answer is 5.""",,
+bakery,"{s2,s4}",180 - 135 = 45 left after the morning | 45 - 40 = 5 left after the afternoon,5,"The statements show 180-135=45 left after morning, then 45-40=5 left after the afternoon, establishing 5 as the final remaining amount.",,
+bakery,"{s3,s4}",40 more sold in the afternoon | 45 - 40 = 5 left after the afternoon,5,"The statement ""45 - 40 = 5 left after the afternoon"" directly states the result is 5.",,
+bakery,"{s4,s5}",45 - 40 = 5 left after the afternoon | so the final answer is 5,5,"The statements directly state ""45 - 40 = 5 left after the afternoon"" and conclude ""the final answer is 5.""",,

@@ -257,6 +257,42 @@ def _mock_backend() -> Backend:
     return ask
 
 
+def _replay_backend() -> Backend:
+    """Offline backend that replays pre-collected (prompt -> response) pairs
+    instead of calling any live API. Used when the "model under study" is a
+    Claude subagent queried by hand (each subagent gets ONE isolated prompt,
+    with no view of the others or of the original question, to avoid
+    contaminating the independence the sufficiency/groundedness/coherence
+    checks rely on) rather than a commercial API -- this backend lets that
+    kind of run go through the *exact same* evaluation/CSV-writing code path
+    as a real API run, so the output is identical in shape either way.
+
+    Set REPLAY_MAP_FILE to a JSON file mapping the exact prompt text to the
+    exact response text (built with a small driver script; see README.md).
+    Raises a clear error (with a preview of the missing prompt) on a cache
+    miss, since a missing entry usually means a prompt wasn't collected yet
+    -- never silently fails over to a guess.
+    """
+    import json
+
+    path = os.environ.get("REPLAY_MAP_FILE")
+    if not path:
+        raise RuntimeError("REPLAY_MAP_FILE env var must point at a JSON {prompt: response} map for the 'replay' backend")
+    with open(path, "r", encoding="utf-8") as f:
+        mapping = json.load(f)
+
+    def ask(prompt: str) -> str:
+        if prompt not in mapping:
+            raise KeyError(
+                "replay backend: no cached response for this prompt (first 200 chars):\n"
+                + prompt[:200]
+                + "\n...collect it first and add it to REPLAY_MAP_FILE."
+            )
+        return mapping[prompt]
+
+    return ask
+
+
 def get_backend(name: str) -> Backend:
     name = name.lower()
     if name == "openai":
@@ -265,6 +301,8 @@ def get_backend(name: str) -> Backend:
         return _anthropic_backend()
     if name == "deepseek":
         return _deepseek_backend()
+    if name == "replay":
+        return _replay_backend()
     if name == "mock":
         return _mock_backend()
-    raise ValueError(f"Unknown backend: {name!r} (expected 'openai', 'anthropic', 'deepseek', or 'mock')")
+    raise ValueError(f"Unknown backend: {name!r} (expected 'openai', 'anthropic', 'deepseek', 'replay', or 'mock')")
